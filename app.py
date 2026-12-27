@@ -9,6 +9,7 @@ from hashlib import sha256
 from dotenv import dotenv_values
 
 import streamlit as st
+from voice import microphone, speaker, transcribe
 from llm_client import GROQ, GROQ_MODELS, PROVIDERS, ROUTER, LOCAL, generate, explain, groq_models
 
 from languages import (ALERTS, DISCLAIMERS, REFUSALS, LANGUAGES, translate,
@@ -37,6 +38,11 @@ state.setdefault("messages", [])
 state.setdefault("topic", "General")
 state.setdefault("clarifications", 0)
 state.setdefault("times", [""] * len(state.messages))
+state.setdefault("voice_turns", set())
+state.setdefault("reply_languages", {})
+state.setdefault("call_session", 0)
+state.setdefault("call_active", False)
+state.setdefault("auto_speak", True)
 state.setdefault("facts", [])
 notes = load_notes()
 css = Path(__file__).with_name("desk.css").read_text(encoding="utf8")
@@ -208,12 +214,31 @@ prescribe an FIR. Do not ask a follow-up question."""
     return answer, mode
 
 
-def example(topic, message):
+def example(topic, message, voice=False):
     state.topic = topic
     state.pending = message
+    state.pending_voice = voice
+
+
+def end_call():
+    state.call_active = False
+    state.call_session += 1
+
+
+def toggle_call():
+    if state.call_active:
+        end_call()
+    else:
+        state.call_session += 1
+        state.call_active = True
 
 
 def reset():
+    end_call()
+    state.voice_turns = set()
+    state.reply_languages = {}
+    state.pop("pending_voice", None)
+    state.pop("failed_voice", None)
     state.messages = []
     state.times = []
     state.facts = []
@@ -230,6 +255,13 @@ with st.sidebar:
     st.markdown('<div class="brand"><span class="crest">⚖︎</span> AmanatLegal</div>', unsafe_allow_html=True)
     st.selectbox("Language · زبان", LANGUAGES, key="language",
                  format_func=lambda lang: "اردو · Urdu" if lang == "Urdu" else lang)
+    voice_mode = st.radio(t("Mode"), ["Chat", "Voice Call"], horizontal=True,
+                          format_func=t, key="mode", on_change=end_call) == "Voice Call"
+    if voice_mode:
+        st.button(t("Hang Up") if state.call_active else t("Start Call"),
+                  icon=":material/call_end:" if state.call_active else ":material/call:",
+                  on_click=toggle_call, key="call_toggle", use_container_width=True)
+        state.auto_speak = st.checkbox(t("Auto-Speak Replies"), value=state.auto_speak, key="read_aloud")
     st.markdown(f'<div class="eyebrow">{t("Connection")}</div>', unsafe_allow_html=True)
     provider = st.selectbox(t("Provider"), list(PROVIDERS), format_func=t, key="provider")
     variable, default = PROVIDERS[provider]
@@ -285,6 +317,36 @@ st.markdown(f"""
 <span class="tag">{'اردو' if language == 'Urdu' else language}</span></div>
 <small>{DISCLAIMER}</small>
 </section>""", unsafe_allow_html=True)
+transcript = None
+if voice_mode:
+    with st.container(border=True):
+        st.markdown(f'<div class="dot {"live" if state.call_active else ""}">{t("Call Active") if state.call_active else t("Voice Call")}</div>', unsafe_allow_html=True)
+        if state.call_active and not problem:
+            use_recorder = provider == GROQ and st.radio(
+                t("Speech input"), ["Groq recording", "Browser speech"],
+                format_func=t, horizontal=True, key="speech_input") == "Groq recording"
+            if use_recorder:
+                st.caption(t("Groq Whisper transcribes your audio. The transcript goes to chat. Avoid private details."))
+                recording = st.audio_input(t("Record, speak, then press stop. Preview before sending."),
+                                           key=f"audio_{state.call_session}", sample_rate=16000)
+                if recording and st.button(t("Send recording to Groq"), key="send_audio", type="primary"):
+                    try:
+                        with st.spinner(t("Preparing a reply…")):
+                            transcript = transcribe(recording.getvalue(), language, key)
+                        if not transcript:
+                            st.warning(t("No microphone signal. Check the selected input device and volume."))
+                    except Exception as exc:
+                        code = getattr(exc, "code", None)
+                        st.error("Groq Whisper " + (f"HTTP {code} · " if code else "") +
+                                 t("Transcription failed. Retry or use browser speech."))
+            else:
+                st.caption(t("Each tap sends one spoken turn automatically. Your browser may process speech online. Avoid private details."))
+                transcript = microphone(t, language, state.call_session)
+            if not isinstance(transcript, str):
+                transcript = None
+            elif len(transcript) > 1800:
+                st.warning(t("Voice message too long. Please use shorter sentences."))
+                transcript = None
 if problem:
     st.error(problem)
     if variable and not key:
@@ -327,19 +389,22 @@ def assistant_text(body):
             st.markdown(line)
 
 
-def show(entry, timestamp):
+def show(entry, timestamp, position, auto=False, spoken=False):
     role, body, label = entry
     user = role == "user"
     category = label.rsplit(" - ", 1)[-1]
+    tag = " [Voice]" if spoken or position in state.voice_turns else ""
     with st.chat_message("user" if user else "assistant",
                          avatar=":material/person:" if user else ":material/balance:"):
         st.markdown(f'<div class="meta from-{role}"><b>{t("You") if user else "AmanatLegal"}</b>'
-                    f'<span class="tag">{escape(t(category))}</span><time>{escape(timestamp)}</time></div>',
+                    f'<span class="tag">{escape(t(category))}{tag}</span><time>{escape(timestamp)}</time></div>',
                     unsafe_allow_html=True)
         if role == "user":
             st.text(body)
         else:
             assistant_text(body)
+            speaker(t, body, state.reply_languages.get(position, language), position,
+                    f"{state.call_session}-{position}" if auto else "", state.call_session)
 
 
 def suggestions():
@@ -363,10 +428,14 @@ def suggestions():
     return [t("Which documents should I bring?"), t("Do I need an advocate?")]
 
 
-for entry, timestamp in zip(state.messages, state.times):
-    show(entry, timestamp)
+for position, (entry, timestamp) in enumerate(zip(state.messages, state.times)):
+    show(entry, timestamp, position)
 retry = st.empty()
-message = st.chat_input(t("Ask a legal question…"), key="composer", disabled=bool(problem), max_chars=1800) or state.pop("pending", "")
+typed = st.chat_input(t("Ask a legal question…"), key="composer", disabled=bool(problem), max_chars=1800)
+pending = state.pop("pending", "")
+pending_voice = state.pop("pending_voice", False)
+message = typed or pending or transcript or ""
+spoken = not typed and (pending_voice if pending else bool(transcript))
 if not problem and message.strip():
     urgent = bool(DANGER.search(message)) and not is_clearly_off_topic(message)
     if urgent:
@@ -376,7 +445,7 @@ if not problem and message.strip():
     else:
         entry = ("user", message.strip(), "You - " + topic)
         sent = clock()
-        show(entry, sent)
+        show(entry, sent, len(state.messages), spoken=spoken)
         messages = [*state.messages, entry]
 
         try:
@@ -392,6 +461,7 @@ if not problem and message.strip():
                      else f"{model} - {explain(provider, exc)}")
             if getattr(exc, "code", None) in (400, 404):
                 state.failed_message = message
+                state.failed_voice = spoken
                 if provider == GROQ and exc.code == 404 and state.get("catalog"):
                     state.catalog = [name for name in state.catalog if name != model]
                 if exc.detail:
@@ -402,12 +472,17 @@ if not problem and message.strip():
             state.pop("failed_message", None)
             state.clarifications += int(mode == "listen")
             label = "Legal scope" if mode == "blocked" else f"{provider} / {model} - {topic}"
+            if spoken:
+                state.voice_turns.add(len(state.messages))
+            state.reply_languages[len(state.messages)+1] = language
             state.messages.extend([entry, ("model", reply, label)])
             state.times.extend([sent, clock()])
-            show(state.messages[-1], state.times[-1])
+            show(state.messages[-1], state.times[-1], len(state.messages)-1,
+                 auto=voice_mode and state.call_active and state.auto_speak)
 
 if state.get("failed_message") and not problem:
-    retry.button(t("Retry with selected model"), on_click=example, args=(topic, state.failed_message))
+    retry.button(t("Retry with selected model"), on_click=example,
+                 args=(topic, state.failed_message, state.get("failed_voice", False)))
 followups = suggestions()
 if followups and state.messages[-2][1] in followups:
     followups.remove(state.messages[-2][1])
@@ -428,11 +503,11 @@ facts_card.markdown(f'<div class="factbox"><b>{t("Case facts")} · {escape(t(top
                     f'<small>{t("Intake draft")} · {len(state.messages)//2} {t("exchanges")}</small></div>', unsafe_allow_html=True)
 
 export = f"# AmanatLegal\n\n{t('Language')} · {language}  \n{t('Provider')} · {t(provider)} / {model}\n"
-for (role, body, label), timestamp in zip(state.messages, state.times):
+for position, ((role, body, label), timestamp) in enumerate(zip(state.messages, state.times)):
     source, _, category = label.rpartition(" - ")
     if role == "user":
         body = "    " + body.replace("\n", "\n    ")
-        source = t("You")
+        source = t("You") + (" [Voice]" if position in state.voice_turns else "")
     elif source:
         service, _, engine = source.partition(" / ")
         source = f"AmanatLegal · {t(service)} / {engine}"

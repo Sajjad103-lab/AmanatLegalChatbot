@@ -59,6 +59,20 @@ If a reply uses the wrong script, AmanatLegal asks the same provider to restate 
 
 Keep desk.css and .streamlit/config.toml with the app. Streamlit 1.69 or later is required for the input and layout controls.
 
+## Voice Call mode
+
+This is an in-browser voice-call simulation. It does not use a PSTN or Twilio phone line, dial a number, reach an advocate or contact emergency services.
+
+1. Open AmanatLegal on localhost or HTTPS in a browser with Web Speech support. Keep voice.py and voice.js alongside app.py. No extra Python audio package is needed.
+2. Pick your language, choose **Voice Call** in the sidebar and press **Start Call**. With Groq, the default is **Groq recording**. Press the microphone, allow access, speak, stop, preview and click **Send recording to Groq**. The browser uploads the recording to Streamlit. Sending forwards it to [Groq Whisper](https://console.groq.com/docs/speech-to-text) for transcription and uses the account's audio quota. Check the preview and avoid private details.
+3. Alternatively use **Browser speech** (the default for other providers). Tap to speak one short turn and pause. The browser automatically submits the final transcript. If the browser speech service fails, use Groq recording. If the recording itself is silent, check microphone permissions, the selected input device and its volume. The text box remains available.
+4. **Auto-Speak Replies** reads a brief summary and any labeled advocate verdict during an active call. **Speak Reply** also works in Chat. Use **Stop audio** to interrupt playback. Check the full card for qualifications and details.
+5. **Hang Up** stops the microphone and playback. Already submitted requests may finish. Download Chat includes successful spoken turns marked `[Voice]`. Reset Chat clears the transcript.
+
+Recognition uses Pakistani Urdu for Urdu and Roman Urdu speakers, so a Roman Urdu transcript may appear in Urdu script. Responses follow the selected language. Roman Urdu playback uses an English voice for Latin text. Pronunciation, installed voices, microphone permissions and autoplay depend on your browser and device. If autoplay is blocked, try **Speak Reply**.
+
+In Browser speech mode the app receives only transcripts. Browser speech services may process audio or text online even when the chat provider is local Ollama. The recording option is available only with Groq. Use fictional details and turn off automatic playback in public. Privacy and legal scope checks apply to transcribed text after transcription. Review transcripts for recognition errors.
+
 ## Scope tests
 
 Start each case with Reset Chat.
@@ -76,7 +90,7 @@ Obvious unrelated prompts are filtered locally. Ambiguous requests go through th
 1. **0–30s** Show the privacy warning and click Phone theft. Explain what to preserve and what to avoid.
 2. **30–60s** Enter “Police ko report kar di hai. Ab kya sambhalun?” Show history and explain that the selected provider receives previous turns.
 3. **60–90s** Reset and click Illegal eviction. Point out the emergency warning before the questions. Show the lawyer checklist and disclaimer.
-4. **90–120s** Download the Markdown transcript, reset, then try Online fraud. Explain why the assistant cannot promise recovery or give court-ready advice.
+4. **90–120s** Download the Markdown transcript, reset, then try Cyber fraud. Explain why the assistant cannot promise recovery or give court-ready advice.
 
 ## How it works
 

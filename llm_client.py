@@ -1,4 +1,10 @@
-"""Only contact the provider chosen for this turn."""
+"""Server-only chat routing for AmanatLegal."""
+import logging
+import re
+import time
+from hashlib import sha256
+from threading import Lock
+
 import requests
 
 GROQ = "Groq (Free Tier)"
@@ -19,13 +25,47 @@ ENDPOINTS = {
 }
 
 
-def groq_models(key):
-    response = requests.get("https://api.groq.com/openai/v1/models",
-                            headers={"Authorization": f"Bearer {key}"},
-                            timeout=6, allow_redirects=False)
-    response.raise_for_status()
-    available = {item["id"] for item in response.json()["data"] if item.get("active", True)}
-    return [name for name in GROQ_MODELS if name in available]
+# AMANAT_ROUTES is a comma-separated list of provider:model entries.
+# Split once because OpenRouter free variants and Ollama tags contain colons.
+DEFAULT_ROUTES = ",".join([
+    *("groq:" + name for name in GROQ_MODELS),
+    "openrouter:openai/gpt-oss-20b:free", "openrouter:openrouter/free",
+    "ollama:llama3.2:3b",
+])
+SERVICES = {"groq": GROQ, "openrouter": ROUTER, "ollama": LOCAL, "gemini": GEMINI}
+LOG = logging.getLogger(__name__)
+_COOLDOWNS = {}
+_LOCK = Lock()
+COOLDOWN_SECONDS = 30
+
+
+def routes(setting):
+    configured = setting("AMANAT_ROUTES") or DEFAULT_ROUTES
+    candidates = []
+    keys = {}
+    for entry in configured.split(","):
+        name, _, model = entry.strip().partition(":")
+        provider = SERVICES.get(name.lower())
+        if not provider or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,119}", model):
+            LOG.warning("Ignoring invalid AMANAT_ROUTES entry")
+            continue
+        if provider == ROUTER and not (model.endswith(":free") or model == "openrouter/free"):
+            continue
+        if provider == LOCAL and model.endswith((":cloud", "-cloud")):
+            continue
+        variable = PROVIDERS[provider][0]
+        if variable not in keys:
+            keys[variable] = setting(variable) if variable else ""
+        if variable and not keys[variable]:
+            continue
+        candidate = (provider, model, keys[variable])
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+class RoutesExhausted(Exception):
+    pass
 
 
 class ProviderError(Exception):
@@ -43,7 +83,7 @@ def generate(provider, model, key, system, history):
         contents = [types.Content(role=role, parts=[types.Part.from_text(text=text)])
                     for role, text, _ in history]
         try:
-            with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=45000)) as client:
+            with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20000)) as client:
                 result = client.models.generate_content(
                     model=model, contents=contents,
                     config=types.GenerateContentConfig(system_instruction=system,
@@ -63,7 +103,7 @@ def generate(provider, model, key, system, history):
         headers["Authorization"] = f"Bearer {key}"
         payload.update(temperature=0.2)
     response = requests.post(ENDPOINTS[provider], headers=headers, json=payload,
-                             timeout=(6, 150 if provider == LOCAL else 60), allow_redirects=False)
+                             timeout=(4, 45 if provider == LOCAL else 20), allow_redirects=False)
     if response.status_code != 200:
         try:
             error = response.json().get("error", "")
@@ -82,23 +122,27 @@ def generate(provider, model, key, system, history):
     return data["choices"][0]["message"]["content"]
 
 
-def explain(provider, exc):
-    code = getattr(exc, "code", None)
-    prefix = f"{provider} · HTTP {code}" if code else provider
-    if code == 429:
-        fix = "Quota reached. Wait for reset or switch to Ollama."
-    elif provider == LOCAL and code == 404:
-        fix = "Run ollama pull with the selected model name."
-    elif code in (401, 403) and provider != LOCAL:
-        fix = f"Check {PROVIDERS[provider][0]} and account access or switch to Ollama."
-    elif code in (400, 404, 422):
-        fix = "Switch Model in the sidebar and retry."
-    elif code:
-        fix = "Retry later or switch providers."
-    elif isinstance(exc, (ValueError, KeyError, IndexError, TypeError, AttributeError)):
-        fix = "No readable message received. Retry or switch models."
-    elif provider == LOCAL:
-        fix = "Check that Ollama is running on localhost:11434 with ollama serve."
-    else:
-        fix = "Connection failed. Check your network or switch to Ollama."
-    return f"{prefix} — {fix}"
+def route(candidates, system, history):
+    """Try configured routes in order. Never log the prompt or return diagnostics."""
+    for provider, model, key in candidates:
+        identity = (provider, model, sha256(key.encode()).digest())
+        with _LOCK:
+            if _COOLDOWNS.get(identity, 0) > time.monotonic():
+                continue
+            _COOLDOWNS.pop(identity, None)
+        try:
+            result = generate(provider, model, key, system, history)
+            if not isinstance(result, str) or not result.strip():
+                raise ValueError("Empty model response")
+            return result, provider, model
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            detail = getattr(exc, "detail", "") or str(exc)
+            if key:
+                detail = detail.replace(key, "[redacted]")
+            LOG.warning("Chat failure provider=%s model=%s status=%s error=%s detail=%r",
+                        provider, model, code, type(exc).__name__, detail[:1000])
+            with _LOCK:
+                _COOLDOWNS[identity] = time.monotonic() + COOLDOWN_SECONDS
+    LOG.error("Chat routes exhausted or cooling down (%d configured)", len(candidates))
+    raise RoutesExhausted()

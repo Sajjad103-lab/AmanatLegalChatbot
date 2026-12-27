@@ -69,7 +69,7 @@ def microphone(t, language, session):
     result = control(
         key=f"mic_{session}",
         data=dict(kind="mic", lang="en-US" if language == "English" else "ur-PK",
-                  network=t("Browser speech service failed. Try Groq recording or type below."),
+                  network=t("Browser speech service failed. Try recording or type below."),
                   device=t("No microphone signal. Check the selected input device and volume."),
                   ready=t("Tap to speak"), listening=t("Listening · Cancel"),
                   denied=t("Microphone blocked. Allow microphone access or type below."),

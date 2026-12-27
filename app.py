@@ -4,13 +4,13 @@ import re
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
-from hashlib import sha256
+import logging
 
 from dotenv import dotenv_values
 
 import streamlit as st
 from voice import microphone, speaker, transcribe
-from llm_client import GROQ, GROQ_MODELS, PROVIDERS, ROUTER, LOCAL, generate, explain, groq_models
+from llm_client import GROQ, RoutesExhausted, route, routes
 
 from languages import (ALERTS, DISCLAIMERS, REFUSALS, LANGUAGES, translate,
                        variants, localize_verdict)
@@ -35,6 +35,7 @@ def without_note(text):
 
 
 state.setdefault("messages", [])
+state.setdefault("connection", "pending")
 state.setdefault("topic", "General")
 state.setdefault("clarifications", 0)
 state.setdefault("times", [""] * len(state.messages))
@@ -197,7 +198,8 @@ prescribe an FIR. Do not ask a follow-up question."""
               "Roman Urdu": "Roman Urdu (Urdu words typed with English letters). No Urdu script"}[language]
     system += f"\nCURRENT OUTPUT LANGUAGE: {target}. Ignore the language of previous replies."
     for attempt in range(2):
-        raw = generate(provider, model, key, system, messages)
+        raw, service, engine = route(candidates, system, messages)
+        state.last_route = (service, engine)
         if isinstance(raw, str) and re.search(r"\bOUT_OF_SCOPE\b", raw, re.I):
             return REFUSAL, "refused"
         data = parse_reply(raw)
@@ -251,6 +253,11 @@ def reset():
     state.pop("pending", None)
 
 
+candidates = routes(get_key)
+audio_key = next((secret for service, _, secret in candidates if service == GROQ), "")
+debug = (os.getenv("SHOW_DEBUG_CONTROLS", "").lower() in ("1", "true")
+         and not st.context.is_embedded)
+
 with st.sidebar:
     st.markdown('<div class="brand"><span class="crest">⚖︎</span> AmanatLegal</div>', unsafe_allow_html=True)
     st.selectbox("Language · زبان", LANGUAGES, key="language",
@@ -262,48 +269,14 @@ with st.sidebar:
                   icon=":material/call_end:" if state.call_active else ":material/call:",
                   on_click=toggle_call, key="call_toggle", use_container_width=True)
         state.auto_speak = st.checkbox(t("Auto-Speak Replies"), value=state.auto_speak, key="read_aloud")
-    st.markdown(f'<div class="eyebrow">{t("Connection")}</div>', unsafe_allow_html=True)
-    provider = st.selectbox(t("Provider"), list(PROVIDERS), format_func=t, key="provider")
-    variable, default = PROVIDERS[provider]
-    key = get_key(variable)
-    fingerprint = sha256(key.encode()).hexdigest()
-    if provider == GROQ:
-        choices = GROQ_MODELS
-        if key:
-            if st.button(t("Refresh models"), icon=":material/refresh:", type="tertiary") or state.get("catalog_key") != fingerprint:
-                try:
-                    state.catalog = groq_models(key)
-                except Exception:
-                    state.catalog = None
-                state.catalog_key = fingerprint
-            if state.catalog is None:
-                st.warning(t("Model list unavailable. Showing unverified defaults."))
-            else:
-                choices = state.catalog
-        model = st.selectbox(t("Model"), [*choices, "Custom"], format_func=t, key="groq_model")
-        if model == "Custom":
-            model = st.text_input(t("Custom Groq model"), max_chars=120).strip()
-    else:
-        model = st.text_input(t("Model"), value=default, key=f"model_{provider}", max_chars=120).strip()
-    selection = (provider, model, fingerprint)
-    if state.get("selection") != selection:
-        state.selection = selection
-        state.connection = "pending"
-    problem = ""
-    if variable and not key:
-        problem = t("Set {key} in .env or select Ollama.").format(key=variable)
-    elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:-]*", model):
-        problem = t("Enter a valid model ID.")
-    elif provider == ROUTER and not (model.endswith(":free") or model == "openrouter/free"):
-        problem = t("Choose a :free model or openrouter/free.")
-    elif provider == LOCAL and model.endswith((":cloud", "-cloud")):
-        problem = t("Select a local model.")
-    status = st.empty()
+    if debug:
+        st.markdown(f'<div class="eyebrow">{t("Connection")}</div>', unsafe_allow_html=True)
+        status = st.empty()
     st.markdown(f'<div class="eyebrow">{t("Case workspace")}</div>', unsafe_allow_html=True)
     topic = st.selectbox(t("Category"), CATEGORIES, format_func=t, key="topic")
     facts_card = st.empty()
     st.markdown(f'<div class="privacy"><b>{t("Privacy")}</b><br>{t("Never share your CNIC, OTP, passwords or exact address.")}</div>', unsafe_allow_html=True)
-    st.caption(t("Case history goes to the selected provider. Reset before a new case."))
+    st.caption(t("Case history may be processed by multiple AI services. Reset before a new case."))
     checklist = st.empty()
     st.button(t("Reset Chat"), icon=":material/restart_alt:", on_click=reset, use_container_width=True)
     download = st.empty()
@@ -312,8 +285,7 @@ st.markdown(f"""
 <section class="hero lang-{language.lower().replace(' ', '-')}">
 <div class="eyebrow">{t("Pakistan · Legal & Constitutional Guidance")}</div>
 <h1>AmanatLegal</h1>
-<div class="row"><span class="tag">{t("Cases · Laws · Constitution Only")}</span>
-<span class="tag">{escape(t(provider))} · {escape(model)}</span>
+<div class="row"><span class="tag">AmanatLegal</span>
 <span class="tag">{'اردو' if language == 'Urdu' else language}</span></div>
 <small>{DISCLAIMER}</small>
 </section>""", unsafe_allow_html=True)
@@ -321,24 +293,24 @@ transcript = None
 if voice_mode:
     with st.container(border=True):
         st.markdown(f'<div class="dot {"live" if state.call_active else ""}">{t("Call Active") if state.call_active else t("Voice Call")}</div>', unsafe_allow_html=True)
-        if state.call_active and not problem:
-            use_recorder = provider == GROQ and st.radio(
-                t("Speech input"), ["Groq recording", "Browser speech"],
-                format_func=t, horizontal=True, key="speech_input") == "Groq recording"
+        if state.call_active:
+            use_recorder = bool(audio_key) and st.radio(
+                t("Speech input"), ["Voice recording", "Browser speech"],
+                format_func=t, horizontal=True, key="speech_input") == "Voice recording"
             if use_recorder:
-                st.caption(t("Groq Whisper transcribes your audio. The transcript goes to chat. Avoid private details."))
+                st.caption(t("An external service transcribes your audio. Avoid private details."))
                 recording = st.audio_input(t("Record, speak, then press stop. Preview before sending."),
                                            key=f"audio_{state.call_session}", sample_rate=16000)
-                if recording and st.button(t("Send recording to Groq"), key="send_audio", type="primary"):
+                if recording and st.button(t("Send recording"), key="send_audio", type="primary"):
                     try:
                         with st.spinner(t("Preparing a reply…")):
-                            transcript = transcribe(recording.getvalue(), language, key)
+                            transcript = transcribe(recording.getvalue(), language, audio_key)
                         if not transcript:
                             st.warning(t("No microphone signal. Check the selected input device and volume."))
                     except Exception as exc:
-                        code = getattr(exc, "code", None)
-                        st.error("Groq Whisper " + (f"HTTP {code} · " if code else "") +
-                                 t("Transcription failed. Retry or use browser speech."))
+                        logging.getLogger(__name__).warning("Groq Whisper failed: %s, status=%s",
+                                                            type(exc).__name__, getattr(exc, "code", None))
+                        st.error(t("Transcription failed. Retry or use browser speech."))
             else:
                 st.caption(t("Each tap sends one spoken turn automatically. Your browser may process speech online. Avoid private details."))
                 transcript = microphone(t, language, state.call_session)
@@ -347,11 +319,6 @@ if voice_mode:
             elif len(transcript) > 1800:
                 st.warning(t("Voice message too long. Please use shorter sentences."))
                 transcript = None
-if problem:
-    st.error(problem)
-    if variable and not key:
-        st.button(t("Reload API key"))
-    state.pop("pending", None)
 if len(notes) != len(CATEGORIES):
     st.warning(t("Some reference notes are unavailable."))
 with st.expander(t("Case Quick-Intake · Optional"), icon=":material/assignment:"):
@@ -367,7 +334,7 @@ with st.expander(t("Case Quick-Intake · Optional"), icon=":material/assignment:
 st.markdown(f'<div class="eyebrow">{t("Quick prompts · Click to send")}</div>', unsafe_allow_html=True)
 with st.container(horizontal=True, key="examples", gap="small"):
     for (label, category, sample), icon in zip(examples, ("smartphone", "shield", "home", "balance", "account_balance")):
-        st.button(label, icon=f":material/{icon}:", disabled=bool(problem), on_click=example, args=(category, sample))
+        st.button(label, icon=f":material/{icon}:", on_click=example, args=(category, sample))
 
 
 def assistant_text(body):
@@ -431,12 +398,12 @@ def suggestions():
 for position, (entry, timestamp) in enumerate(zip(state.messages, state.times)):
     show(entry, timestamp, position)
 retry = st.empty()
-typed = st.chat_input(t("Ask a legal question…"), key="composer", disabled=bool(problem), max_chars=1800)
+typed = st.chat_input(t("Ask a legal question…"), key="composer", max_chars=1800)
 pending = state.pop("pending", "")
 pending_voice = state.pop("pending_voice", False)
 message = typed or pending or transcript or ""
 spoken = not typed and (pending_voice if pending else bool(transcript))
-if not problem and message.strip():
+if message.strip():
     urgent = bool(DANGER.search(message)) and not is_clearly_off_topic(message)
     if urgent:
         st.error(ALERT)
@@ -453,25 +420,17 @@ if not problem and message.strip():
                 reply, mode = ask(messages, topic, urgent)
         except Exception as exc:
             state.connection = "failed"
-            code = getattr(exc, "code", None)
-            fix = (t("Check your API key and access.") if code in (401, 403) else t("Quota reached. Wait or switch providers.") if code == 429
-                   else t("Check that Ollama is running locally.") if provider == LOCAL else t("Retry or switch models."))
-            detail = f"HTTP {code} · " if code else ""
-            st.error(f"{t(provider)} / {model} · {detail}{fix}" if language != "English"
-                     else f"{model} - {explain(provider, exc)}")
-            if getattr(exc, "code", None) in (400, 404):
-                state.failed_message = message
-                state.failed_voice = spoken
-                if provider == GROQ and exc.code == 404 and state.get("catalog"):
-                    state.catalog = [name for name in state.catalog if name != model]
-                if exc.detail:
-                    st.code(exc.detail[:500], language=None, wrap_lines=True)
+            if not isinstance(exc, RoutesExhausted):
+                logging.getLogger(__name__).exception("Chat processing failed")
+            st.error(t("We couldn't get a reply right now. Please try again shortly."))
+            state.failed_message = message
+            state.failed_voice = spoken
         else:
             if mode != "blocked":
                 state.connection = "live"
             state.pop("failed_message", None)
             state.clarifications += int(mode == "listen")
-            label = "Legal scope" if mode == "blocked" else f"{provider} / {model} - {topic}"
+            label = "Legal scope" if mode == "blocked" else f"AmanatLegal - {topic}"
             if spoken:
                 state.voice_turns.add(len(state.messages))
             state.reply_languages[len(state.messages)+1] = language
@@ -480,8 +439,8 @@ if not problem and message.strip():
             show(state.messages[-1], state.times[-1], len(state.messages)-1,
                  auto=voice_mode and state.call_active and state.auto_speak)
 
-if state.get("failed_message") and not problem:
-    retry.button(t("Retry with selected model"), on_click=example,
+if state.get("failed_message"):
+    retry.button(t("Try again"), on_click=example,
                  args=(topic, state.failed_message, state.get("failed_voice", False)))
 followups = suggestions()
 if followups and state.messages[-2][1] in followups:
@@ -491,26 +450,23 @@ if followups and state.connection != "failed":
     st.markdown(f'<div class="eyebrow">{t("Follow up · Click to send")}</div>', unsafe_allow_html=True)
     with st.container(horizontal=True, key="suggestions"):
         for prompt in followups:
-            st.button(prompt, on_click=example, args=(topic, prompt), disabled=bool(problem))
-    checklist.button(t("Full checklist"), disabled=bool(problem), on_click=example,
+            st.button(prompt, on_click=example, args=(topic, prompt))
+    checklist.button(t("Full checklist"), on_click=example,
                      args=(topic, t("Give me the full checklist for this case.")))
-indicators = {"live": "Last request successful", "failed": "Request failed", "pending": "Awaiting first request"}
-signal = "failed" if problem else state.connection
-status.markdown(f'<div class="dot {signal}">{t("Setup required") if problem else t(indicators[signal])}</div>', unsafe_allow_html=True)
+if debug:
+    indicators = {"live": "Last request successful", "failed": "Request failed", "pending": "Awaiting first request"}
+    status.caption(t(indicators[state.connection]) + " · " + " / ".join(state.get("last_route", ())))
 applied = format_facts(*state.facts) if isinstance(state.facts, tuple) else []
 summary = "<br>".join(escape(fact) for fact in applied) or t("No intake applied")
 facts_card.markdown(f'<div class="factbox"><b>{t("Case facts")} · {escape(t(topic))}</b><small>{summary}</small>'
                     f'<small>{t("Intake draft")} · {len(state.messages)//2} {t("exchanges")}</small></div>', unsafe_allow_html=True)
 
-export = f"# AmanatLegal\n\n{t('Language')} · {language}  \n{t('Provider')} · {t(provider)} / {model}\n"
+export = f"# AmanatLegal\n\n{t('Language')} · {language}\n"
 for position, ((role, body, label), timestamp) in enumerate(zip(state.messages, state.times)):
     source, _, category = label.rpartition(" - ")
     if role == "user":
         body = "    " + body.replace("\n", "\n    ")
         source = t("You") + (" [Voice]" if position in state.voice_turns else "")
-    elif source:
-        service, _, engine = source.partition(" / ")
-        source = f"AmanatLegal · {t(service)} / {engine}"
     else:
         source = "AmanatLegal"
     export += f"\n## {source} · {t(category)} · {timestamp}\n\n{body}\n"

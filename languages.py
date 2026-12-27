@@ -1,6 +1,13 @@
 """AmanatLegal interface text. English keys keep widget values language independent."""
 LANGUAGES = ("Urdu", "English", "Roman Urdu")
 TEXT = {
+    "We couldn't get a reply right now. Please try again shortly.": ("فی الحال جواب نہیں مل سکا۔ کچھ دیر بعد دوبارہ کوشش کریں۔", "Abhi jawab nahi mil saka. Thori dair baad dobara koshish karein."),
+    "Try again": ("دوبارہ کوشش کریں", "Dobara koshish karein"),
+    "Case history may be processed by multiple AI services. Reset before a new case.": ("گفتگو ایک سے زیادہ اے آئی سروسز کو بھیجی جا سکتی ہے۔ نئے معاملے سے پہلے گفتگو صاف کریں۔", "Chat aik se zyada AI services ko bheji ja sakti hai. Naye case se pehle chat saaf karein."),
+    "Voice recording": ("آواز ریکارڈ کریں", "Awaz record karein"),
+    "Send recording": ("ریکارڈنگ بھیجیں", "Recording bhejein"),
+    "An external service transcribes your audio. Avoid private details.": ("ایک بیرونی سروس آواز کو تحریر میں بدلتی ہے۔ نجی معلومات نہ دیں۔", "Bairooni service awaz ko text mein badalti hai. Zaati tafseel na dein."),
+    "Browser speech service failed. Try recording or type below.": ("براؤزر کی سروس ناکام رہی۔ ریکارڈنگ آزمائیں یا لکھیں۔", "Browser speech nahi chali. Recording azmayein ya likhein."),
     "Speech input": ("آواز کا طریقہ", "Awaz ka tareeqa"),
     "Groq recording": ("Groq ریکارڈنگ", "Groq recording"),
     "Browser speech": ("براؤزر کی آواز", "Browser speech"),
